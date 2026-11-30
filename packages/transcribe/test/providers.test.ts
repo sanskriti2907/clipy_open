@@ -1164,6 +1164,61 @@ describe("gemini", () => {
     expect(fenced.segments).toEqual([{ startMs: 0, endMs: 2000, text: "Fenced ```code``` reply" }]);
   });
 
+  describe("thinking parts", () => {
+    it("ignores thought parts returned before the JSON transcript", async () => {
+      server = await fakeServer((_req, res) =>
+        json(res, {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: "Listening carefully to the audio before transcribing...", thought: true },
+                  { text: JSON.stringify({ language: "en", segments: [{ start: 0.2, end: 1.5, text: "Hello world." }] }) },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+      const r = await transcribeGemini(await audioInput(2), { apiKey: KEY, baseUrl: server.url });
+      expect(r.language).toBe("en");
+      expect(r.segments).toEqual([{ startMs: 200, endMs: 1500, text: "Hello world." }]);
+    });
+
+    it("joins only non-thought parts when thought parts are interleaved", async () => {
+      server = await fakeServer((_req, res) =>
+        json(res, {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: "Draft: {\"segments\":[]}", thought: true },
+                  { text: '{"segments":[', thought: false },
+                  { text: "double-checking timestamps", thought: true },
+                  { text: '{"start":0,"end":1,"text":"Split reply."}]}' },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+      const r = await transcribeGemini(await audioInput(2), { apiKey: KEY, baseUrl: server.url });
+      expect(r.segments).toEqual([{ startMs: 0, endMs: 1000, text: "Split reply." }]);
+    });
+
+    it("treats a reply containing only thought parts as having no transcript without leaking thought text", async () => {
+      server = await fakeServer((_req, res) =>
+        json(res, {
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ segments: [{ start: 0, end: 1, text: SECRET_TEXT }] }), thought: true }] } }],
+        }),
+      );
+      const err = await transcribeGemini(await audioInput(2), { apiKey: KEY, baseUrl: server.url }).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(ProviderError);
+      expect((err as Error).message).toMatch(/gemini.*had no transcript/);
+      expect((err as Error).message).not.toContain(SECRET_TEXT);
+    });
+  });
+
   it("reports HTTP errors safely", async () => {
     server = await fakeServer((_req, res) => json(res, { error: { message: SECRET_TEXT } }, 400));
     await expectSafeError(transcribeGemini(await audioInput(1), { apiKey: KEY, baseUrl: server.url }), "gemini", 400);
